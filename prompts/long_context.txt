@@ -1,0 +1,9 @@
+Consider the following scenario: A software company has been developing a project management tool for 3 years. They started with 5 developers and now have 25. Their codebase has grown from 10,000 lines to 500,000 lines. They use microservices architecture with 12 different services. Each service has its own database. They deploy to AWS using Kubernetes. Their CI/CD pipeline runs 2000 tests that take 45 minutes to complete. They have 1000 active users who generate 50GB of data per month. The system handles 100 requests per second during peak hours.
+
+Given this context, analyze the following:
+1. What are the top 3 scalability challenges they likely face?
+2. What monitoring metrics would be most critical?
+3. How should they approach technical debt at this stage?
+4. What team structure would you recommend?
+
+Provide a detailed but concise analysis addressing each point.

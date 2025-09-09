@@ -1,0 +1,30 @@
+# Environment
+.env
+
+# Run artifacts
+runs/
+
+# Temporary files
+*.tmp
+*.log
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Editor directories
+.vscode/
+.idea/
+
+# Python (if you add analysis scripts later)
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+venv/
+env/
+.venv/
+
+# Node (if you add web UI later)
+node_modules/
+npm-debug.log*

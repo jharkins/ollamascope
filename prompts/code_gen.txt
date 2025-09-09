@@ -1,0 +1,1 @@
+Write a Python function that implements binary search on a sorted list. Include proper error handling and return -1 if the element is not found.

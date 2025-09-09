@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cat:*)",
+      "Bash(./analyze.sh)",
+      "Bash(dstat:*)",
+      "Bash(nvidia-smi:*)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}

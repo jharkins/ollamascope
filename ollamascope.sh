@@ -36,6 +36,9 @@ parse_footer() {
   
   # First strip ANSI escape codes from the log
   local clean_log=$(mktemp)
+  # Ensure temp file is always cleaned up
+  trap "rm -f '$clean_log'" RETURN
+  
   sed 's/\x1B\[[0-9;?]*[a-zA-Z]//g' "$logfile" > "$clean_log"
 
   # Strip trailing 's' where needed, tolerate spacing
@@ -50,8 +53,6 @@ parse_footer() {
 
   eval_count=$(awk '/^eval count:/ {print $(NF-1)}' "$clean_log" | tail -n1)
   prompt_eval_count=$(awk '/^prompt eval count:/ {print $(NF-1)}' "$clean_log" | tail -n1)
-  
-  rm "$clean_log"
 
   echo "$total_s|$load_s|$eval_s|$eval_rate|$prompt_eval_rate|$eval_count|$prompt_eval_count"
 }
@@ -121,7 +122,21 @@ HOSTNAME_SHORT="$(hostname -s || echo host)"
 RUN_ID="$(iso_utc)_${HOSTNAME_SHORT}_$(echo "$MODEL" | tr ':' '-' | tr '/' '-')"
 [[ -n "$TAG" ]] && RUN_ID="${RUN_ID}_${TAG}"
 RUN_DIR="${OUTDIR}/${RUN_ID}"
-mkdir -p "$RUN_DIR"
+
+# Use flock for concurrent safety
+LOCK_FILE="/tmp/ollamascope.lock"
+(
+  flock -x 200
+  
+  # Check if directory already exists (race condition protection)
+  if [[ -d "$RUN_DIR" ]]; then
+    # Add microseconds to make unique
+    RUN_ID="${RUN_ID}_$$_$(date +%N)"
+    RUN_DIR="${OUTDIR}/${RUN_ID}"
+  fi
+  
+  mkdir -p "$RUN_DIR"
+) 200>"$LOCK_FILE"
 
 # ---------- materialize prompt ----------
 if [[ -n "$PROMPT_FILE" ]]; then
@@ -161,25 +176,81 @@ dstat --time --cpu --mem --load --output "${RUN_DIR}/sys_metrics.csv" "$INTERVAL
 SYS_PID=$!
 
 cleanup() {
-  [[ -n "$GPU_PID" ]] && kill "$GPU_PID" 2>/dev/null || true
-  [[ -n "$SYS_PID"  ]] && kill "$SYS_PID"  2>/dev/null || true
+  # Properly terminate and verify process death
+  if [[ -n "$GPU_PID" ]]; then
+    kill "$GPU_PID" 2>/dev/null || true
+    # Wait up to 2 seconds for process to die
+    for i in {1..20}; do
+      if ! kill -0 "$GPU_PID" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    # Force kill if still alive
+    kill -9 "$GPU_PID" 2>/dev/null || true
+  fi
+  
+  if [[ -n "$SYS_PID" ]]; then
+    kill "$SYS_PID" 2>/dev/null || true
+    # Wait up to 2 seconds for process to die
+    for i in {1..20}; do
+      if ! kill -0 "$SYS_PID" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    # Force kill if still alive
+    kill -9 "$SYS_PID" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 
 # ---------- run ollama ----------
+# Set timeout (default 10 minutes, configurable via env)
+OLLAMA_TIMEOUT="${OLLAMA_TIMEOUT:-600}"
+
 START_MS="$(ms_now)"
-if [[ -n "$PROMPT_FILE" ]]; then
-  # read prompt file into a single argument safely
-  PROMPT_CONTENT=$(cat "${RUN_DIR}/prompt.txt")
-  ollama run "$MODEL" --verbose "$PROMPT_CONTENT" 2>&1 | tee "${RUN_DIR}/run.log"
-else
-  ollama run "$MODEL" --verbose "$PROMPT" 2>&1 | tee "${RUN_DIR}/run.log"
-fi
+
+# Function to run ollama with timeout
+run_ollama_with_timeout() {
+  local timeout_pid
+  
+  # Start ollama in background
+  if [[ -n "$PROMPT_FILE" ]]; then
+    printf '%s' "$(cat "${RUN_DIR}/prompt.txt")" | ollama run "$MODEL" --verbose 2>&1 | tee "${RUN_DIR}/run.log" &
+  else
+    printf '%s' "$PROMPT" | ollama run "$MODEL" --verbose 2>&1 | tee "${RUN_DIR}/run.log" &
+  fi
+  
+  local ollama_pid=$!
+  
+  # Start timeout watchdog
+  ( sleep "$OLLAMA_TIMEOUT" && kill -TERM $ollama_pid 2>/dev/null ) &
+  timeout_pid=$!
+  
+  # Wait for ollama to finish
+  if wait $ollama_pid 2>/dev/null; then
+    # Ollama finished normally, kill the timeout
+    kill $timeout_pid 2>/dev/null || true
+    return 0
+  else
+    # Timeout occurred or error
+    echo "Warning: ollama process timed out after ${OLLAMA_TIMEOUT}s" >&2
+    return 1
+  fi
+}
+
+run_ollama_with_timeout || true
+
 END_MS="$(ms_now)"
 
 # ---------- stop samplers ----------
 cleanup
 trap - EXIT
+
+# ---------- ensure log is fully written ----------
+sync  # Force filesystem buffers to disk
+sleep 0.1  # Small delay to ensure ollama's output is fully written
 
 # ---------- parse footer & write summary ----------
 FOOTER="$(parse_footer "${RUN_DIR}/run.log")"
@@ -191,25 +262,31 @@ PROMPT_RATE=$(echo "$FOOTER" | cut -d'|' -f5)
 EVAL_COUNT=$(echo "$FOOTER" | cut -d'|' -f6)
 PROMPT_COUNT=$(echo "$FOOTER" | cut -d'|' -f7)
 
+# Validate and sanitize extracted values
+validate_numeric() {
+  local val="$1"
+  local default="${2:-0}"
+  if [[ -z "$val" ]] || ! [[ "$val" =~ ^[0-9]+\.?[0-9]*$ ]]; then
+    echo "$default"
+  else
+    echo "$val"
+  fi
+}
+
+TOTAL_S=$(validate_numeric "$TOTAL_S" "0")
+LOAD_S=$(validate_numeric "$LOAD_S" "0")
+EVAL_S=$(validate_numeric "$EVAL_S" "0")
+EVAL_RATE=$(validate_numeric "$EVAL_RATE" "0")
+PROMPT_RATE=$(validate_numeric "$PROMPT_RATE" "0")
+EVAL_COUNT=$(validate_numeric "$EVAL_COUNT" "0")
+PROMPT_COUNT=$(validate_numeric "$PROMPT_COUNT" "0")
+
+# Sanity checks
+if (( $(echo "$TOTAL_S < 0" | bc -l) )); then TOTAL_S="0"; fi
+if (( $(echo "$EVAL_RATE < 0 || $EVAL_RATE > 10000" | bc -l) )); then EVAL_RATE="0"; fi
+
 # Prefer jq if present; otherwise write minimal JSON manually
 if command -v jq >/dev/null 2>&1; then
-  # Ensure all values are numbers, default to 0 if empty
-  TOTAL_S="${TOTAL_S:-0}"
-  LOAD_S="${LOAD_S:-0}"
-  EVAL_S="${EVAL_S:-0}"
-  EVAL_RATE="${EVAL_RATE:-0}"
-  PROMPT_RATE="${PROMPT_RATE:-0}"
-  EVAL_COUNT="${EVAL_COUNT:-0}"
-  PROMPT_COUNT="${PROMPT_COUNT:-0}"
-  
-  # Validate numbers (set to 0 if not a valid number)
-  [[ "$TOTAL_S" =~ ^[0-9.]+$ ]] || TOTAL_S="0"
-  [[ "$LOAD_S" =~ ^[0-9.]+$ ]] || LOAD_S="0"
-  [[ "$EVAL_S" =~ ^[0-9.]+$ ]] || EVAL_S="0"
-  [[ "$EVAL_RATE" =~ ^[0-9.]+$ ]] || EVAL_RATE="0"
-  [[ "$PROMPT_RATE" =~ ^[0-9.]+$ ]] || PROMPT_RATE="0"
-  [[ "$EVAL_COUNT" =~ ^[0-9]+$ ]] || EVAL_COUNT="0"
-  [[ "$PROMPT_COUNT" =~ ^[0-9]+$ ]] || PROMPT_COUNT="0"
   
   jq -n \
     --arg run_id "$RUN_ID" \
